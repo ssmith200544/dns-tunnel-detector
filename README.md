@@ -216,12 +216,7 @@ search, Zeek `dns.log`, or Suricata `eve.json`).
 }
 ```
 
-### Control mapping (CMMC L2 / NIST SP 800-171)
-- **3.13.1** — boundary protection: covert DNS channels cross the boundary
-- **3.14.6 / 3.14.7** — monitor for and identify unauthorized use
-- **3.3.5** — correlate audit record review to surface this activity
 
----
 
 ## 5. Files
 - `dnstunnel.py` — the detector (live, pcap, and CSV in one command)
