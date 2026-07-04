@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Local test artifacts (not part of the tool)
+*.pcap
+*.pcapng
+from_pcap.csv
+clean.csv
+test.pcap
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
