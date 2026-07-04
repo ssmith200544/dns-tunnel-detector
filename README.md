@@ -19,6 +19,7 @@ sudo python3 dnstunnel.py --live --seconds 60
 ## 1. Problem Definition
 
 ### The specific problem
+
 DNS tunneling hides non-DNS data inside DNS queries and responses. An implant
 encodes bytes into the subdomain of a query (`<encoded-data>.attacker.com`); the
 attacker's authoritative name server decodes them and answers back through
@@ -27,6 +28,7 @@ exfiltration — riding on ordinary-looking DNS. This tool detects that channel
 from the traffic it produces.
 
 ### Why it matters
+
 DNS is the soft spot in most egress controls. Firewalls and web proxies that
 tightly govern HTTP/HTTPS routinely let UDP/53 out untouched, and DNS is often
 unlogged or under-analyzed. That combination makes it a durable, well-documented
@@ -36,6 +38,7 @@ environment, an undetected DNS channel is a direct route for controlled data to
 leave the boundary — a reportable breach that perimeter tooling never sees.
 
 ### Existing tools and approaches
+
 The current landscape falls into four buckets:
 
 - **Signature / rule engines** (Suricata, Snort): match known-bad patterns.
@@ -56,6 +59,7 @@ Underneath, detection reduces to a few signals: high subdomain **entropy**
 return data).
 
 ### The gap this tool fills
+
 There's a missing middle: a **portable, transparent, dependency-light** detector
 a defender can point at whatever they have and get an explainable answer — no
 SIEM, no ML pipeline, no cloud, no Zeek deployment. `dnstunnel` targets that gap:
@@ -63,7 +67,7 @@ SIEM, no ML pipeline, no cloud, no Zeek deployment. `dnstunnel` targets that gap
 - **One tool, three inputs** — live wire, pcap, or CSV — so it fits triage,
   forensics, and monitoring without changing tools.
 - **Explainable by construction** — every point in the score carries a written
-  reason, so an analyst (or an auditor) can see *why* a domain was flagged
+  reason, so an analyst (or an auditor) can see _why_ a domain was flagged
   rather than trusting a black box.
 - **Runs anywhere** — the log path is pure standard library, safe to drop into a
   restricted environment and easy to audit.
@@ -77,6 +81,7 @@ small, reviewable program.
 ## 2. System Design
 
 ### High-level architecture
+
 A four-stage pipeline. The three input sources normalize into the same
 per-query record, so the aggregation, scoring, and reporting stages are
 identical regardless of where the data came from.
@@ -108,14 +113,14 @@ identical regardless of where the data came from.
 
 The scoring model (thresholds live in `DEFAULT_THRESHOLDS`):
 
-| Rule | Points | Signal |
-|------|:------:|--------|
-| Subdomain churn (unique ratio ≥ 0.8, ≥ 20 queries) | +2 | Every request is unique — new data each time |
-| Long subdomains (avg ≥ 30 chars) | +2 | Encoded payloads pack labels toward the 63-char limit |
-| High-entropy labels (avg ≥ 3.5 bits/char) | +2 | base32/64/hex looks random; `mail`/`api` do not |
-| Tunnel-favored qtypes (≥ 30% TXT/NULL/CNAME) | +1 | Carry more return data than an A record |
-| High NXDOMAIN ratio (≥ 50%) | +1 | Some tunnels/beacons generate many misses |
-| High query volume (≥ 100) | +1 | Bulk exfil is chatty |
+| Rule                                               | Points | Signal                                                |
+| -------------------------------------------------- | :----: | ----------------------------------------------------- |
+| Subdomain churn (unique ratio ≥ 0.8, ≥ 20 queries) |   +2   | Every request is unique — new data each time          |
+| Long subdomains (avg ≥ 30 chars)                   |   +2   | Encoded payloads pack labels toward the 63-char limit |
+| High-entropy labels (avg ≥ 3.5 bits/char)          |   +2   | base32/64/hex looks random; `mail`/`api` do not       |
+| Tunnel-favored qtypes (≥ 30% TXT/NULL/CNAME)       |   +1   | Carry more return data than an A record               |
+| High NXDOMAIN ratio (≥ 50%)                        |   +1   | Some tunnels/beacons generate many misses             |
+| High query volume (≥ 100)                          |   +1   | Bulk exfil is chatty                                  |
 
 Verdict: `HIGH` ≥ 5 · `MEDIUM` 3–4 · `LOW` 1–2 · `BENIGN` 0. `HIGH`
 deliberately requires **several signals at once**, which is what keeps
@@ -146,6 +151,7 @@ legitimate high-cardinality services (CDNs, telemetry) out of the top.
 ## 3. Evaluation
 
 ### How it was tested
+
 Testing covered all three input paths plus failure modes:
 
 - **Synthetic dataset with known ground truth** (`make_sample_dns.py`): normal
@@ -162,6 +168,7 @@ Testing covered all three input paths plus failure modes:
   and malformed CSV all exit with a clear message rather than a traceback.
 
 ### Results
+
 - The tunnel was reliably flagged **HIGH (7–8 / 8)** with all expected reasons.
 - The CDN — which sent **more** queries than the tunnel (400 vs 300) — correctly
   stayed at **LOW**, because its subdomains are short, low-entropy, and reused.
@@ -172,11 +179,12 @@ Testing covered all three input paths plus failure modes:
   source host (`192.168.4.33`), confirming the wire-to-report path works on real
   traffic.
 
-Scope note: this is validation against synthetic and self-generated *real*
+Scope note: this is validation against synthetic and self-generated _real_
 traffic with known labels, not a large third-party labeled corpus. The
 thresholds are reasoned defaults and should be tuned per environment.
 
 ### Known issues
+
 - **Channel, not payload** — it detects the tunnel; it does not decode what was
   exfiltrated.
 - **Static thresholds are evadable** — a low-and-slow tunnel with short,
@@ -216,20 +224,17 @@ search, Zeek `dns.log`, or Suricata `eve.json`).
 }
 ```
 
-### Control mapping (CMMC L2 / NIST SP 800-171)
-- **3.13.1** — boundary protection: covert DNS channels cross the boundary
-- **3.14.6 / 3.14.7** — monitor for and identify unauthorized use
-- **3.3.5** — correlate audit record review to surface this activity
-
 ---
 
 ## 5. Files
+
 - `dnstunnel.py` — the detector (live, pcap, and CSV in one command)
 - `sample_dns.csv` — bundled example so it runs with zero setup
 - `make_sample_dns.py` — how that example was generated (test fixture)
 - `pcap_to_csv.py` — optional standalone pcap→CSV converter
 
 ## 6. Roadmap
+
 1. Native Suricata `eve.json` and Zeek `dns.log` parsers.
 2. Per-source-IP rollup so one host stands out across throwaway domains.
 3. Request/response pairing for accurate rcode on live/pcap input.
