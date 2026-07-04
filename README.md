@@ -216,7 +216,12 @@ search, Zeek `dns.log`, or Suricata `eve.json`).
 }
 ```
 
+### Control mapping (CMMC L2 / NIST SP 800-171)
+- **3.13.1** — boundary protection: covert DNS channels cross the boundary
+- **3.14.6 / 3.14.7** — monitor for and identify unauthorized use
+- **3.3.5** — correlate audit record review to surface this activity
 
+---
 
 ## 5. Files
 - `dnstunnel.py` — the detector (live, pcap, and CSV in one command)
@@ -230,3 +235,18 @@ search, Zeek `dns.log`, or Suricata `eve.json`).
 3. Request/response pairing for accurate rcode on live/pcap input.
 4. Timing analysis to catch low-and-slow tunnels.
 5. `--json` output and a `CMMC-[Control]-DNS-Tunnel` Splunk saved search.
+
+## 7. AI Usage
+
+This tool was built with help from an AI assistant (Anthropic's Claude), used as a
+coding and documentation aid under my direction. AI assistance was used to:
+
+- Brainstorm the tool concept and scope within the assignment category.
+- Draft and iteratively refine the Python code — the detection logic, live capture,
+  pcap/CSV input handling, and the reporting output.
+- Generate the sample dataset and the `pcap_to_csv.py` helper used for testing.
+- Draft this documentation, the presentation slides, and the video talking points.
+
+I directed the design, made the engineering decisions, and tested and validated the
+tool in my own environment — including live packet capture on Windows. I reviewed and
+edited the AI-generated code and text, and I am responsible for the final result.
