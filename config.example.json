@@ -1,0 +1,33 @@
+{
+  "_comment": "All sections are optional. Anything omitted keeps the built-in default. Pass with --config.",
+
+  "thresholds": {
+    "min_queries": 20,
+    "unique_ratio": 0.8,
+    "avg_sub_len": 30,
+    "avg_entropy": 3.5,
+    "tunnel_qtype_ratio": 0.30,
+    "nxdomain_ratio": 0.50,
+    "high_volume": 100
+  },
+
+  "weights": {
+    "churn": 2,
+    "length": 2,
+    "entropy": 2,
+    "qtype": 1,
+    "nxdomain": 1,
+    "volume": 1
+  },
+
+  "verdict": {
+    "high": 5,
+    "medium": 3,
+    "low": 1
+  },
+
+  "allowlist": [
+    "akamai-cdn.net",
+    "cloudfront.net"
+  ]
+}

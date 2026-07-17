@@ -33,9 +33,16 @@ enclave.
 
 import argparse
 import csv
+import json
 import math
 import sys
 from collections import Counter
+
+
+def die(msg):
+    """Print an error to stderr and exit 2 (kept distinct from alert exit codes)."""
+    print("ERROR: " + msg, file=sys.stderr)
+    raise SystemExit(2)
 
 
 # ---------------------------------------------------------------------------
@@ -159,48 +166,102 @@ DEFAULT_THRESHOLDS = {
     "high_volume": 100,         # raw query count considered high
 }
 
+# Points each rule contributes when it fires. Override via --config.
+DEFAULT_WEIGHTS = {
+    "churn": 2, "length": 2, "entropy": 2,
+    "qtype": 1, "nxdomain": 1, "volume": 1,
+}
 
-def score_domain(f, t):
-    """Return (score, [reasons]). Each rule adds points and explains itself."""
+# Score cut-offs for each verdict. Override via --config.
+DEFAULT_VERDICT = {"high": 5, "medium": 3, "low": 1}
+
+# MITRE ATT&CK techniques a positive detection maps to.
+ATTACK_TECHNIQUES = [
+    "T1071.004 (Application Layer Protocol: DNS)",
+    "T1048 (Exfiltration Over Alternative Protocol)",
+]
+
+
+def score_domain(f, thresholds, weights=None):
+    """Return (score, [reasons]). Each rule adds its weight and explains itself."""
+    t = thresholds
+    w = weights or DEFAULT_WEIGHTS
     score = 0
     reasons = []
 
     if f["query_count"] >= t["min_queries"] and f["unique_ratio"] >= t["unique_ratio"]:
-        score += 2
+        score += w["churn"]
         reasons.append("high subdomain churn (unique ratio %.2f)" % f["unique_ratio"])
 
     if f["avg_sub_len"] >= t["avg_sub_len"]:
-        score += 2
+        score += w["length"]
         reasons.append("long subdomains (avg %.0f chars)" % f["avg_sub_len"])
 
     if f["avg_entropy"] >= t["avg_entropy"]:
-        score += 2
+        score += w["entropy"]
         reasons.append("high-entropy labels (avg %.2f bits/char)" % f["avg_entropy"])
 
     if f["tunnel_qtype_ratio"] >= t["tunnel_qtype_ratio"]:
-        score += 1
+        score += w["qtype"]
         reasons.append("tunnel-favored record types (%.0f%% TXT/NULL/CNAME)"
                        % (f["tunnel_qtype_ratio"] * 100))
 
     if f["nxdomain_ratio"] >= t["nxdomain_ratio"]:
-        score += 1
+        score += w["nxdomain"]
         reasons.append("high NXDOMAIN ratio (%.0f%%)" % (f["nxdomain_ratio"] * 100))
 
     if f["query_count"] >= t["high_volume"]:
-        score += 1
+        score += w["volume"]
         reasons.append("high query volume (%d queries)" % f["query_count"])
 
     return score, reasons
 
 
-def verdict(score):
-    if score >= 5:
+def max_score(weights=None):
+    """Total points available -- used for the 'N/max' display and JSON."""
+    return sum((weights or DEFAULT_WEIGHTS).values())
+
+
+def verdict(score, cutoffs=None):
+    c = cutoffs or DEFAULT_VERDICT
+    if score >= c["high"]:
         return "HIGH"
-    if score >= 3:
+    if score >= c["medium"]:
         return "MEDIUM"
-    if score >= 1:
+    if score >= c["low"]:
         return "LOW"
     return "BENIGN"
+
+
+# ---------------------------------------------------------------------------
+# Configuration (thresholds / weights / verdict cut-offs / allowlist)
+# ---------------------------------------------------------------------------
+
+def default_config():
+    return {
+        "thresholds": dict(DEFAULT_THRESHOLDS),
+        "weights": dict(DEFAULT_WEIGHTS),
+        "verdict": dict(DEFAULT_VERDICT),
+        "allowlist": [],
+    }
+
+
+def load_config(path):
+    """Merge a user JSON config over the defaults. Missing keys keep defaults."""
+    cfg = default_config()
+    if not path:
+        return cfg
+    try:
+        with open(path) as fh:
+            user = json.load(fh)
+    except (OSError, ValueError) as exc:
+        die("couldn't read config %s (%s)" % (path, exc))
+    for key in ("thresholds", "weights", "verdict"):
+        if isinstance(user.get(key), dict):
+            cfg[key].update(user[key])
+    if isinstance(user.get("allowlist"), list):
+        cfg["allowlist"] = [str(d).lower().strip().rstrip(".") for d in user["allowlist"]]
+    return cfg
 
 
 # ---------------------------------------------------------------------------
@@ -221,7 +282,7 @@ def load_csv(path):
         reader = csv.DictReader(fh)
         required = {"query", "qtype", "rcode"}
         if not required.issubset(set(reader.fieldnames or [])):
-            sys.exit("ERROR: CSV must have at least columns: timestamp,src_ip,query,qtype,rcode")
+            die("CSV must have at least columns: timestamp,src_ip,query,qtype,rcode")
         for row in reader:
             query = row.get("query", "")
             if not query:
@@ -240,7 +301,7 @@ def _scapy():
         return types.SimpleNamespace(DNS=DNS, DNSQR=DNSQR, IP=IP, IPv6=IPv6,
                                      PcapReader=PcapReader, sniff=sniff)
     except ImportError:
-        sys.exit("ERROR: this mode needs scapy. Install it with:\n    pip install scapy")
+        die("this mode needs scapy. Install it with:\n    pip install scapy")
 
 
 def _ingest_packet(pkt, domains, L):
@@ -296,12 +357,12 @@ def sniff_live(iface=None, seconds=30):
     except KeyboardInterrupt:
         pass  # stop early, still report what we captured
     except PermissionError:
-        sys.exit("ERROR: capture needs privileges -- re-run with sudo (Linux/macOS) "
-                 "or as Administrator (Windows).")
+        die("capture needs privileges -- re-run with sudo (Linux/macOS) "
+            "or as Administrator (Windows).")
     except Exception as exc:
-        sys.exit("ERROR: couldn't start capture (%s).\n"
-                 "Install a capture backend -- libpcap (Linux/macOS) or Npcap (Windows) -- "
-                 "and run with privileges. To pick an interface, pass --iface." % type(exc).__name__)
+        die("couldn't start capture (%s).\n"
+            "Install a capture backend -- libpcap (Linux/macOS) or Npcap (Windows) -- "
+            "and run with privileges. To pick an interface, pass --iface." % type(exc).__name__)
     return domains
 
 
@@ -347,19 +408,24 @@ def load_any(path):
     return load_csv(path)
 
 
-def analyze(domains, thresholds):
+def analyze(domains, config=None):
     """Score every domain and return rows sorted worst-first."""
+    cfg = config or default_config()
+    thresholds, weights, cutoffs = cfg["thresholds"], cfg["weights"], cfg["verdict"]
+    allow = set(cfg.get("allowlist") or [])
+
     results = []
     for reg, acc in domains.items():
         f = acc.features()
-        score, reasons = score_domain(f, thresholds)
-        results.append({
-            "domain": reg,
-            "score": score,
-            "verdict": verdict(score),
-            "reasons": reasons,
-            "features": f,
-        })
+        if reg in allow:
+            score, reasons, v = 0, ["allowlisted in config"], "BENIGN"
+        else:
+            score, reasons = score_domain(f, thresholds, weights)
+            v = verdict(score, cutoffs)
+        row = {"domain": reg, "score": score, "verdict": v, "reasons": reasons, "features": f}
+        if v in ("HIGH", "MEDIUM"):
+            row["attack"] = list(ATTACK_TECHNIQUES)
+        results.append(row)
     results.sort(key=lambda r: r["score"], reverse=True)
     return results
 
@@ -377,6 +443,7 @@ MEANING = {
               "It could be exfiltration, or a noisy-but-legitimate service. Verify.",
     "LOW":    "A weak signal only. Most often this is benign (a CDN, telemetry, or "
               "analytics service). Worth a glance if the domain is unfamiliar.",
+    "BENIGN": "No tunneling indicators -- this looks like ordinary DNS activity.",
 }
 
 
@@ -428,7 +495,7 @@ def _banner(results):
     print("=" * 70)
 
 
-def print_report(results, show_all, top):
+def print_report(results, show_all, top, max_pts=8):
     _banner(results)
 
     shown = [r for r in results if show_all or r["score"] > 0]
@@ -440,7 +507,14 @@ def print_report(results, show_all, top):
     for r in shown:
         f = r["features"]
         sources = f["sources"]
-        print("\n[%s]  %s     risk score %d/8" % (r["verdict"], r["domain"], r["score"]))
+
+        # BENIGN domains only appear under --all; keep them to one compact line.
+        if r["verdict"] == "BENIGN":
+            print("\n[BENIGN]  %s     score %d/%d   (%d queries, entropy %.2f)"
+                  % (r["domain"], r["score"], max_pts, f["query_count"], f["avg_entropy"]))
+            continue
+
+        print("\n[%s]  %s     risk score %d/%d" % (r["verdict"], r["domain"], r["score"], max_pts))
         if sources:
             print("  Source host(s): " + ", ".join(sources[:5]) +
                   (" (+%d more)" % (len(sources) - 5) if len(sources) > 5 else ""))
@@ -448,6 +522,8 @@ def print_report(results, show_all, top):
               % (f["query_count"], f["unique_subs"], f["avg_sub_len"], f["avg_entropy"]))
 
         print("  What this means: " + MEANING[r["verdict"]])
+        if r.get("attack"):
+            print("  MITRE ATT&CK: " + ", ".join(r["attack"]))
 
         if r["reasons"]:
             print("  Why it was flagged:")
@@ -461,13 +537,48 @@ def print_report(results, show_all, top):
             print("    %d. %s" % (i, action))
 
 
+def print_json(results, max_pts):
+    """Machine-readable output for SIEM ingest / pipelines."""
+    out = []
+    for r in results:
+        f = r["features"]
+        out.append({
+            "domain": r["domain"],
+            "verdict": r["verdict"],
+            "score": r["score"],
+            "max_score": max_pts,
+            "reasons": r["reasons"],
+            "attack": r.get("attack", []),
+            "sources": f["sources"],
+            "metrics": {
+                "queries": f["query_count"],
+                "unique_subdomains": f["unique_subs"],
+                "avg_subdomain_len": round(f["avg_sub_len"], 1),
+                "avg_entropy": round(f["avg_entropy"], 2),
+                "tunnel_qtype_ratio": round(f["tunnel_qtype_ratio"], 3),
+                "nxdomain_ratio": round(f["nxdomain_ratio"], 3),
+            },
+        })
+    print(json.dumps(out, indent=2))
+
+
+def decide_exit(results, fail_on_high, fail_on_alert):
+    """0 = clean; 1 = the chosen alert threshold was met."""
+    verdicts = {r["verdict"] for r in results}
+    if fail_on_alert and (verdicts & {"HIGH", "MEDIUM"}):
+        return 1
+    if fail_on_high and ("HIGH" in verdicts):
+        return 1
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # 6. CLI
 # ---------------------------------------------------------------------------
 
 def main():
     p = argparse.ArgumentParser(
-        description="DNS tunneling / exfil detector (iteration 1)",
+        description="DNS tunneling / exfil detector (iteration 2)",
         epilog="Examples:\n"
                "  dnstunnel.py capture.pcap            analyze a saved capture\n"
                "  dnstunnel.py queries.csv             analyze an exported log\n"
@@ -486,12 +597,20 @@ def main():
     p.add_argument("--seconds", type=int, default=30, help="live/demo capture window (default 30)")
     p.add_argument("--all", action="store_true", help="show every domain, even score 0")
     p.add_argument("--top", type=int, default=0, help="show only the top N domains")
+    p.add_argument("--config", help="JSON config: thresholds, weights, verdict cut-offs, allowlist")
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON instead of a report")
+    p.add_argument("--fail-on-high", action="store_true",
+                   help="exit 1 if any domain scores HIGH (for automation/CI)")
+    p.add_argument("--fail-on-alert", action="store_true",
+                   help="exit 1 if any domain scores HIGH or MEDIUM")
     args = p.parse_args()
+
+    config = load_config(args.config)
 
     # --- pick a data source -------------------------------------------------
     if args.generate:
         generate_traffic()
-        return
+        return 0
 
     if args.demo:
         import threading
@@ -507,9 +626,15 @@ def main():
     else:
         p.error("give an input file, or use --live / --demo / --generate")
 
-    results = analyze(domains, DEFAULT_THRESHOLDS)
-    print_report(results, args.all, args.top)
+    results = analyze(domains, config)
+    max_pts = max_score(config["weights"])
+    if args.json:
+        print_json(results, max_pts)
+    else:
+        print_report(results, args.all, args.top, max_pts)
+
+    return decide_exit(results, args.fail_on_high, args.fail_on_alert)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
